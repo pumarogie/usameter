@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/server/db/prisma";
@@ -17,7 +18,7 @@ const eventSchema = z.object({
   quantity: z.number().positive().default(1),
   metadata: z.record(z.string(), z.unknown()).optional(),
   timestamp: z.string().datetime().optional(),
-  idempotency_key: z.string().max(255).optional(),
+  idempotency_key: z.string().min(1).max(255).optional(),
 });
 
 const batchEventSchema = z.object({
@@ -227,20 +228,46 @@ async function processSingleEvent(
 
   const tenantId = tenantMap.get(event.tenant_id)!;
 
-  const usageEvent = await prisma.usageEvent.create({
-    data: {
-      tenantId,
-      organizationId,
-      eventType: event.event_type,
-      quantity: event.quantity,
-      metadata: (event.metadata ?? {}) as Record<
-        string,
-        string | number | boolean
-      >,
-      timestamp: event.timestamp ? new Date(event.timestamp) : new Date(),
-      idempotencyKey: event.idempotency_key,
-    },
-  });
+  let usageEvent: { id: string };
+  try {
+    usageEvent = await prisma.usageEvent.create({
+      data: {
+        tenantId,
+        organizationId,
+        eventType: event.event_type,
+        quantity: event.quantity,
+        metadata: (event.metadata ?? {}) as Record<
+          string,
+          string | number | boolean
+        >,
+        timestamp: event.timestamp ? new Date(event.timestamp) : new Date(),
+        idempotencyKey: event.idempotency_key,
+      },
+    });
+  } catch (error) {
+    // Another request may have committed between the lookup and this insert.
+    if (!event.idempotency_key || !(error instanceof Prisma.PrismaClientKnownRequestError)
+        || error.code !== "P2002") {
+      throw error;
+    }
+    const existing = await prisma.usageEvent.findUnique({
+      where: {
+        organizationId_idempotencyKey: {
+          organizationId,
+          idempotencyKey: event.idempotency_key,
+        },
+      },
+      select: { id: true },
+    });
+    if (!existing) throw error;
+    return {
+      id: existing.id,
+      tenant_id: event.tenant_id,
+      event_type: event.event_type,
+      idempotency_key: event.idempotency_key,
+      deduplicated: true,
+    };
+  }
 
   // Cache idempotency key if provided
   if (event.idempotency_key) {
@@ -366,10 +393,10 @@ export async function POST(req: NextRequest) {
     }
 
     // Parse request body
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
 
     // Determine if batch or single event
-    const isBatch = body.events && Array.isArray(body.events);
+    const isBatch = Array.isArray(body?.events);
     let events: ParsedEvent[];
 
     if (isBatch) {
@@ -390,6 +417,18 @@ export async function POST(req: NextRequest) {
         );
       }
       events = [parsed.data];
+    }
+
+    const keys = new Set<string>();
+    for (const { idempotency_key: key } of events) {
+      if (!key) continue;
+      if (keys.has(key)) {
+        return NextResponse.json(
+          { error: "Each event in a batch needs a distinct idempotency key" },
+          { status: 400 },
+        );
+      }
+      keys.add(key);
     }
 
     // Step 1: Find or create all tenants in batch (fixes N+1)
@@ -495,7 +534,15 @@ export async function GET(req: NextRequest) {
     const eventType = searchParams.get("event_type");
     const startDate = searchParams.get("start_date");
     const endDate = searchParams.get("end_date");
-    const limit = Math.min(parseInt(searchParams.get("limit") || "100"), 1000);
+    const limit = Number(searchParams.get("limit") ?? "100");
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+      return NextResponse.json({ error: "limit must be an integer from 1 to 1000" }, { status: 400 });
+    }
+    if ((startDate !== null && !Number.isFinite(Date.parse(startDate))) ||
+        (endDate !== null && !Number.isFinite(Date.parse(endDate))) ||
+        (startDate && endDate && Date.parse(startDate) > Date.parse(endDate))) {
+      return NextResponse.json({ error: "Invalid date range" }, { status: 400 });
+    }
 
     // Build where clause
     const where: Record<string, unknown> = {

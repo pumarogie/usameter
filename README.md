@@ -1,68 +1,34 @@
 # Usameter
 
-A billing-grade usage metering platform for SaaS companies. Track API calls, enforce quotas, and generate invoices with the precision required for financial compliance.
+A usage metering project for SaaS applications. Submit events for a tenant, track consumption against quotas and explore how usage feeds into invoices.
 
-## Overview
+The ingestion API accepts a single event or a batch of up to 1,000. Reuse an event’s idempotency key on retry. Duplicate keys within one batch return HTTP 400 before any events are written. Validate concurrent retries, quota enforcement and invoice reconciliation in a test environment before relying on the totals for billing.
 
-Usameter solves the critical challenge of usage-based billing: accurately measuring, pricing, and enforcing consumption across multi-tenant applications. Built for companies that need to charge customers based on actual usage rather than flat subscriptions.
+## Example integration
 
-### Core Capabilities
-
-- **Event Ingestion** — High-throughput REST API accepting single events or batches of 1,000+
-- **Idempotency** — Guaranteed exactly-once event processing with deduplication
-- **Quota Enforcement** — Real-time limits with soft warnings and hard blocks
-- **Tiered Pricing** — Volume-based pricing with automatic tier calculation
-- **Invoice Generation** — Detailed invoices with full audit trail to source events
-- **Rate Limiting** — Configurable per-second, per-minute, and per-hour limits
-
-## Real-World Example
-
-**Scenario:** You run an AI image generation API. Customers sign up, get API keys, and call your `/generate` endpoint to create images.
-
-**The Problem:** How do you track how many images each customer generates and bill them based on their actual usage?
-
-**The Solution:** Integrate Usameter into your API.
-
-```
-┌──────────────┐     ┌──────────────────┐     ┌─────────────┐
-│ Your Customer│────▶│   Your API       │────▶│  Usameter   │
-│              │     │ (generates image)│     │ (tracks it) │
-└──────────────┘     └──────────────────┘     └─────────────┘
-                                                     │
-                                                     ▼
-                                              ┌─────────────┐
-                                              │ End of Month│
-                                              │ Invoice     │
-                                              └─────────────┘
-```
-
-**Integration (one line in your API):**
+After generating an image, record one unit of usage from your server. Use the same request ID for retries of that operation.
 
 ```typescript
-// After successfully generating an image in your API
-await fetch('https://your-usameter-instance.com/api/v1/events', {
-  method: 'POST',
-  headers: {
-    'Authorization': 'Bearer usa_your_api_key',
-    'Content-Type': 'application/json'
-  },
-  body: JSON.stringify({
-    event_type: 'image_generated',
-    tenant_id: 'customer_123',  // Your customer's ID in your system
-    quantity: 1,
-    metadata: { size: '1024x1024', model: 'dall-e-3' }
-  })
-});
+async function recordImage(tenantId: string, requestId: string) {
+  const response = await fetch(new URL('/api/v1/events', process.env.USAMETER_URL!), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.USAMETER_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      event_type: 'image_generated',
+      tenant_id: tenantId,
+      quantity: 1,
+      idempotency_key: requestId,
+    }),
+  });
+  if (!response.ok) throw new Error(`Usage request failed (${response.status})`);
+  return response.json();
+}
 ```
 
-**What Usameter Does:**
-1. Records every event with the customer ID and event type
-2. Aggregates usage per customer per billing period
-3. Applies your pricing tiers (e.g., first 1,000 images free, then $0.02/image)
-4. Enforces quotas (block customers who exceed limits)
-5. Generates invoices at the end of each billing cycle
-
-**Result:** At the end of the month, you know Customer 123 generated 5,247 images and owe $84.94 based on your pricing tiers.
+Set `USAMETER_URL` and `USAMETER_API_KEY` in the calling application. Keep the token on the server.
 
 ## Architecture
 
@@ -115,7 +81,7 @@ await fetch('https://your-usameter-instance.com/api/v1/events', {
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 22+
 - PostgreSQL 14+
 - Redis 6+
 - Clerk account
@@ -124,7 +90,7 @@ await fetch('https://your-usameter-instance.com/api/v1/events', {
 ### Installation
 
 ```bash
-git clone https://github.com/your-org/usameter.git
+git clone https://github.com/pumarogie/usameter.git
 cd usameter
 
 pnpm install
@@ -132,7 +98,9 @@ pnpm install
 cp env.example .env
 # Configure environment variables
 
-npx prisma db push
+pnpm exec prisma generate
+# Use a fresh development database
+pnpm exec prisma db push
 
 pnpm dev
 ```
@@ -206,7 +174,7 @@ Record usage events.
 }
 ```
 
-**Response:**
+**Single-event response**
 
 ```json
 {
@@ -230,19 +198,7 @@ Query recorded events.
 
 ### Error Responses
 
-**Quota Exceeded (403):**
-
-```json
-{
-  "error": "Quota exceeded",
-  "code": "QUOTA_EXCEEDED",
-  "details": {
-    "limit": 10000,
-    "current": 10000,
-    "reset_at": "2024-02-01T00:00:00Z"
-  }
-}
-```
+An HTTP 403 with `QUOTA_EXCEEDED` includes a `violations` array with the affected tenants and event types.
 
 **Rate Limited (429):**
 
@@ -259,146 +215,6 @@ Query recorded events.
 }
 ```
 
-## Data Model
+## Implementation
 
-### UsageEvent
-
-```prisma
-model UsageEvent {
-  id              String    @id
-  tenantId        String
-  organizationId  String
-  eventType       String
-  quantity        Decimal   @db.Decimal(20, 6)
-  metadata        Json?
-  timestamp       DateTime
-  idempotencyKey  String?
-  invoiceId       String?   // Audit trail
-  billedAt        DateTime?
-
-  @@unique([organizationId, idempotencyKey])
-  @@index([tenantId, eventType, timestamp])
-}
-```
-
-### QuotaLimit
-
-```prisma
-model QuotaLimit {
-  id               String
-  tenantId         String
-  eventType        String
-  limitValue       Decimal
-  enforcementMode  QuotaEnforcementMode  // HARD, SOFT, DISABLED
-  softLimitPercent Int?
-  gracePeriodHours Int?
-  resetAt          DateTime
-}
-```
-
-## Deployment
-
-### Vercel
-
-The project includes Vercel configuration with automated cron jobs:
-
-```json
-{
-  "crons": [
-    {
-      "path": "/api/cron/snapshots",
-      "schedule": "0 1 * * *"
-    }
-  ]
-}
-```
-
-### Self-Hosted
-
-```bash
-pnpm build
-pnpm start
-```
-
-Configure your scheduler to call `/api/cron/snapshots` daily:
-
-```
-Authorization: Bearer <CRON_SECRET>
-```
-
-## Pricing Configuration
-
-### Subscription Plans
-
-| Plan       | Monthly | Included Events | Overage  |
-| ---------- | ------- | --------------- | -------- |
-| Starter    | $29     | 100,000         | $0.50/1K |
-| Growth     | $99     | 500,000         | $0.30/1K |
-| Enterprise | $499    | 5,000,000       | $0.10/1K |
-
-### Tiered Pricing
-
-Configure per event type:
-
-```
-Tier 1: 0-1,000 units @ $0.10/unit
-Tier 2: 1,001-10,000 units @ $0.08/unit
-Tier 3: 10,001+ units @ $0.05/unit
-```
-
----
-
-## How This Project Stands Out
-
-### 1. Billing-Grade Correctness
-
-Most usage tracking systems are built for analytics. Usameter is built for billing:
-
-- **Idempotency keys** prevent duplicate charges on network retries
-- **Event-to-invoice audit trail** lets you prove exactly what was billed
-- **High-precision decimals** (20,6) prevent rounding errors at scale
-- **Atomic quota enforcement** ensures limits are never exceeded
-
-### 2. Production-Ready Reliability
-
-- **Circuit breaker pattern** — Redis failures fall back to PostgreSQL
-- **Batch optimization** — N+1 queries eliminated for high-throughput ingestion
-- **Graceful degradation** — System remains operational when dependencies fail
-
-### 3. Flexible Enforcement Model
-
-Unlike binary on/off quotas:
-
-- **Soft limits** warn customers before hard cutoff
-- **Grace periods** give time to upgrade plans
-- **Enforcement modes** (HARD/SOFT/DISABLED) per tenant/event type
-
-### 4. Complete Billing Pipeline
-
-End-to-end from event to invoice:
-
-- Event ingestion with deduplication
-- Automated daily snapshots
-- Tiered pricing calculation
-- Invoice generation with line-item breakdown
-- Stripe integration for payment processing
-
-### 5. Multi-Tenant by Design
-
-- Organization → Tenant hierarchy
-- Per-tenant quotas and limits
-- Isolated API keys with scoped permissions
-- Tenant auto-provisioning on first event
-
-### 6. Developer Experience
-
-- Type-safe API with tRPC
-- Zod validation on all inputs
-- Comprehensive error responses with actionable details
-- REST API for external integrations
-
----
-
-## License
-
-MIT
+See the [Prisma schema](prisma/schema.prisma) for the data model and the [events route](src/app/api/v1/events/route.ts) for validation, quota checks and response formats.
