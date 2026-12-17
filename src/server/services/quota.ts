@@ -1,125 +1,52 @@
-import { prisma } from "@/server/db/prisma";
-import {
-  checkQuotaEnhanced,
-  withRedisFallback,
-  type QuotaCheckResult,
-} from "@/server/db/redis";
+import type { Prisma, QuotaLimit } from "@prisma/client";
+import type { QuotaCheckResult } from "@/server/db/redis";
 
-export interface QuotaCheckOptions {
-  tenantId: string;
-  eventType: string;
-  quantity: number;
-}
-
-export interface EnhancedQuotaResult extends QuotaCheckResult {
-  quotaExists: boolean;
-}
-
-/**
- * Check quota for a tenant/event type combination
- * Supports soft limits, grace periods, and different enforcement modes
- */
+// Count accepted writes, independent of client-supplied event timestamps.
+// The caller holds the organization's row lock through insertion.
 export async function checkQuota(
-  options: QuotaCheckOptions,
-): Promise<EnhancedQuotaResult> {
-  const { tenantId, eventType, quantity } = options;
-
-  // Fetch quota limit from database
-  const quotaLimit = await prisma.quotaLimit.findUnique({
+  tx: Prisma.TransactionClient,
+  limit: QuotaLimit,
+  quantity: Prisma.Decimal,
+  now: Date,
+): Promise<QuotaCheckResult> {
+  const start =
+    limit.limitType === "MONTHLY"
+      ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+      : limit.limitType === "ROLLING_30D"
+        ? new Date(now.getTime() - 30 * 86400000)
+        : limit.resetAt;
+  const usage = await tx.usageEvent.aggregate({
     where: {
-      tenantId_eventType: {
-        tenantId,
-        eventType,
-      },
+      tenantId: limit.tenantId,
+      eventType: limit.eventType,
+      createdAt: { gte: start },
     },
+    _sum: { quantity: true },
   });
-
-  // No quota configured - allow everything
-  if (!quotaLimit) {
-    return {
-      quotaExists: false,
-      allowed: true,
-      current: 0,
-      limit: Infinity,
-      enforcementMode: "DISABLED",
-    };
-  }
-
-  const periodId = new Date().toISOString().slice(0, 7); // YYYY-MM format
-
-  const result = await withRedisFallback(
-    async () => {
-      return checkQuotaEnhanced(tenantId, eventType, quantity, periodId, {
-        hardLimit: Number(quotaLimit.limitValue),
-        softLimit: quotaLimit.softLimitValue
-          ? Number(quotaLimit.softLimitValue)
-          : undefined,
-        enforcementMode: quotaLimit.enforcementMode,
-        gracePeriodEnd: quotaLimit.gracePeriodEnd ?? undefined,
-        overageAllowed: quotaLimit.overageAllowed
-          ? Number(quotaLimit.overageAllowed)
-          : undefined,
-        resetAt: quotaLimit.resetAt,
-      });
-    },
-    async () => {
-      // Database fallback - aggregate usage since reset
-      const usage = await prisma.usageEvent.aggregate({
-        where: {
-          tenantId,
-          eventType,
-          timestamp: {
-            gte: quotaLimit.resetAt,
-          },
-        },
-        _sum: {
-          quantity: true,
-        },
-      });
-
-      const current = Number(usage._sum.quantity || 0);
-      const limit = Number(quotaLimit.limitValue);
-      const softLimit = quotaLimit.softLimitValue
-        ? Number(quotaLimit.softLimitValue)
-        : undefined;
-      const projectedUsage = current + quantity;
-
-      const inGracePeriod =
-        quotaLimit.gracePeriodEnd && new Date() < quotaLimit.gracePeriodEnd;
-
-      let allowed = true;
-      if (quotaLimit.enforcementMode === "HARD") {
-        allowed = projectedUsage <= limit || !!inGracePeriod;
-      } else if (quotaLimit.enforcementMode === "SOFT") {
-        const maxAllowed =
-          limit +
-          (quotaLimit.overageAllowed ? Number(quotaLimit.overageAllowed) : 0);
-        allowed = projectedUsage <= maxAllowed || !!inGracePeriod;
-      }
-
-      return {
-        allowed,
-        current: projectedUsage,
-        limit,
-        softLimit,
-        warning: softLimit ? projectedUsage > softLimit : false,
-        enforcementMode: quotaLimit.enforcementMode,
-        resetAt: quotaLimit.resetAt,
-        gracePeriodEnd: quotaLimit.gracePeriodEnd ?? undefined,
-      };
-    },
-  );
-
+  const projected = quantity.plus(usage._sum.quantity ?? 0);
+  const ceiling =
+    limit.enforcementMode === "SOFT"
+      ? limit.limitValue.plus(limit.overageAllowed ?? 0)
+      : limit.limitValue;
+  const grace = limit.gracePeriodEnd !== null && now < limit.gracePeriodEnd;
   return {
-    ...result,
-    quotaExists: true,
+    allowed:
+      grace || limit.enforcementMode === "DISABLED" || projected.lte(ceiling),
+    current: usage._sum.quantity?.toNumber() ?? 0,
+    limit: limit.limitValue.toNumber(),
+    softLimit: limit.softLimitValue?.toNumber(),
+    warning:
+      limit.softLimitValue !== null && projected.gt(limit.softLimitValue),
+    enforcementMode: limit.enforcementMode,
+    resetAt: limit.resetAt,
+    gracePeriodEnd: limit.gracePeriodEnd ?? undefined,
   };
 }
 
 /**
  * Build quota error response with reset time information
  */
-export function buildQuotaErrorResponse(result: EnhancedQuotaResult) {
+export function buildQuotaErrorResponse(result: QuotaCheckResult) {
   return {
     error: "Quota exceeded",
     code: "QUOTA_EXCEEDED",

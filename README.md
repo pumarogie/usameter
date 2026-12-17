@@ -4,6 +4,12 @@ A usage metering project for SaaS applications. Submit events for a tenant, trac
 
 The ingestion API accepts a single event or a batch of up to 1,000. Reuse an event’s idempotency key on retry. Duplicate keys within one batch return HTTP 400 before any events are written. Validate concurrent retries, quota enforcement and invoice reconciliation in a test environment before relying on the totals for billing.
 
+## Quota accounting
+
+The events endpoint serializes writes for each organization in PostgreSQL. It checks prior keys and limits before inserting the batch in one transaction. Redis checks request rates before admission and updates rolling counters after commit. The organization lock trades write throughput within a single organization for consistent decisions.
+
+Quotas count acceptance time (`createdAt`). Monthly limits start at midnight UTC on the first day of the month. Rolling limits use the previous 30 days. Custom limits count from `resetAt`. Event timestamps remain available for reporting.
+
 ## Example integration
 
 After generating an image, record one unit of usage from your server. Use the same request ID for retries of that operation.
@@ -39,7 +45,7 @@ Set `USAMETER_URL` and `USAMETER_API_KEY` in the calling application. Keep the t
 │  POST /api/v1/events                                             │
 │  ├─ API Key Validation (SHA256)                                  │
 │  ├─ Rate Limit Check (Redis sliding window)                      │
-│  ├─ Idempotency Check (Redis + PostgreSQL)                       │
+│  ├─ Idempotency Check (PostgreSQL)                              │
 │  ├─ Quota Enforcement (soft/hard limits)                         │
 │  └─ Event Persistence (PostgreSQL)                               │
 └──────────────────────────────────────────────────────────────────┘
@@ -50,9 +56,9 @@ Set `USAMETER_URL` and `USAMETER_API_KEY` in the calling application. Keep the t
 │                                                                  │
 │  PostgreSQL                 Redis                   Stripe       │
 │  ├─ UsageEvent             ├─ Rolling counters     ├─ Customers  │
-│  ├─ UsageSnapshot          ├─ Rate limits          ├─ Subscriptions│
-│  ├─ Invoice                ├─ Quota tracking       └─ Webhooks   │
-│  ├─ Tenant                 └─ Idempotency cache                  │
+│  ├─ UsageSnapshot          └─ Rate limits          ├─ Subscriptions│
+│  ├─ Invoice                                        └─ Webhooks   │
+│  ├─ Tenant                                                       │
 │  └─ QuotaLimit                                                   │
 └──────────────────────────────────────────────────────────────────┘
                               │

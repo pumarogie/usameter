@@ -1,3 +1,4 @@
+import { checkQuota } from "@/server/services/quota";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { Decimal } from "@prisma/client/runtime/library";
@@ -25,7 +26,6 @@ type UsageEventWithTenant = {
 };
 import {
   incrementRollingCounter,
-  checkAndIncrementQuota,
   getCachedAggregation,
   setCachedAggregation,
   withRedisFallback,
@@ -39,7 +39,6 @@ export const usageRouter = router({
         quantity: z.number().positive().default(1),
         metadata: z.record(z.any()).optional(),
         timestamp: z.date().optional(),
-        skipQuotaCheck: z.boolean().default(false),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -64,74 +63,43 @@ export const usageRouter = router({
         });
       }
 
-      // Check quota if not skipped
-      if (!input.skipQuotaCheck) {
-        const periodId = new Date().toISOString().slice(0, 7); // YYYY-MM format
-        const quotaCheck = await withRedisFallback(
-          async () => {
-            const quotaLimit = await prisma.quotaLimit.findUnique({
-              where: {
-                tenantId_eventType: {
-                  tenantId,
-                  eventType: input.eventType,
-                },
-              },
-            });
-
-            if (quotaLimit) {
-              return checkAndIncrementQuota(
-                tenantId,
-                input.eventType,
-                input.quantity,
-                periodId,
-              );
-            }
-            return { allowed: true, current: 0, limit: Infinity };
-          },
-          async () => {
-            // DB fallback for quota check
-            const quotaLimit = await prisma.quotaLimit.findUnique({
-              where: {
-                tenantId_eventType: {
-                  tenantId,
-                  eventType: input.eventType,
-                },
-              },
-            });
-
-            if (quotaLimit) {
-              const usage = await prisma.usageEvent.aggregate({
-                where: {
-                  tenantId,
-                  eventType: input.eventType,
-                  timestamp: {
-                    gte: quotaLimit.resetAt,
-                  },
-                },
-                _sum: {
-                  quantity: true,
-                },
-              });
-
-              const current = Number(usage._sum.quantity || 0);
-              const limit = Number(quotaLimit.limitValue);
-              return {
-                allowed: current + input.quantity <= limit,
-                current: current + input.quantity,
-                limit,
-              };
-            }
-            return { allowed: true, current: 0, limit: Infinity };
-          },
-        );
-
-        if (!quotaCheck.allowed) {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: `Quota exceeded for event type ${input.eventType}. Current: ${quotaCheck.current}, Limit: ${quotaCheck.limit}`,
+      const usageEvent = await prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM organizations WHERE id = ${tenant.organizationId} FOR UPDATE`;
+          const now = new Date();
+          const limit = await tx.quotaLimit.findUnique({
+            where: {
+              tenantId_eventType: { tenantId, eventType: input.eventType },
+            },
           });
-        }
-      }
+          if (limit) {
+            const status = await checkQuota(
+              tx,
+              limit,
+              new Decimal(input.quantity),
+              now,
+            );
+            if (!status.allowed) {
+              throw new TRPCError({
+                code: "FORBIDDEN",
+                message: "Quota exceeded for " + input.eventType,
+              });
+            }
+          }
+          return tx.usageEvent.create({
+            data: {
+              tenantId,
+              organizationId: tenant.organizationId,
+              eventType: input.eventType,
+              quantity: input.quantity,
+              metadata: input.metadata,
+              timestamp: input.timestamp ?? now,
+              createdAt: now,
+            },
+          });
+        },
+        { isolationLevel: "ReadCommitted" },
+      );
 
       // Update Redis rolling counters
       const now = input.timestamp || new Date();
@@ -160,18 +128,6 @@ export const usageRouter = router({
         },
         async () => null,
       );
-
-      // Create usage event in database (async for high throughput)
-      const usageEvent = await prisma.usageEvent.create({
-        data: {
-          tenantId,
-          organizationId: tenant.organizationId,
-          eventType: input.eventType,
-          quantity: input.quantity,
-          metadata: input.metadata,
-          timestamp: now,
-        },
-      });
 
       return {
         id: usageEvent.id,
@@ -343,35 +299,11 @@ export const usageRouter = router({
         };
       }
 
-      const periodId = new Date().toISOString().slice(0, 7);
-
-      const quotaStatus = await withRedisFallback(
-        async () => {
-          return checkAndIncrementQuota(tenantId, input.eventType, 0, periodId);
-        },
-        async () => {
-          // DB fallback
-          const usage = await prisma.usageEvent.aggregate({
-            where: {
-              tenantId,
-              eventType: input.eventType,
-              timestamp: {
-                gte: quotaLimit.resetAt,
-              },
-            },
-            _sum: {
-              quantity: true,
-            },
-          });
-
-          const current = Number(usage._sum.quantity || 0);
-          const limit = Number(quotaLimit.limitValue);
-          return {
-            allowed: current + input.quantity <= limit,
-            current,
-            limit,
-          };
-        },
+      const quotaStatus = await checkQuota(
+        prisma,
+        quotaLimit,
+        new Decimal(input.quantity),
+        new Date(),
       );
 
       return {

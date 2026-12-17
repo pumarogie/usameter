@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
@@ -6,8 +7,6 @@ import { validateApiKey, hasPermission } from "@/server/services/apiKeys";
 import { checkQuota, buildQuotaErrorResponse } from "@/server/services/quota";
 import {
   checkRateLimit,
-  checkIdempotencyKey,
-  setIdempotencyKey,
   withRedisFallback,
   incrementRollingCounter,
 } from "@/server/db/redis";
@@ -41,243 +40,118 @@ interface QuotaViolation {
   error: ReturnType<typeof buildQuotaErrorResponse>;
 }
 
-/**
- * Find or create tenants in batch to avoid N+1 queries
- */
-async function findOrCreateTenants(
-  organizationId: string,
-  tenantExternalIds: string[],
-): Promise<Map<string, string>> {
-  const uniqueIds = [...new Set(tenantExternalIds)];
-
-  // Batch lookup existing tenants
-  const existingTenants = await prisma.tenant.findMany({
-    where: {
-      organizationId,
-      externalId: { in: uniqueIds },
-    },
-    select: { id: true, externalId: true },
-  });
-
-  const tenantMap = new Map<string, string>();
-  existingTenants.forEach((t: { id: string; externalId: string }) =>
-    tenantMap.set(t.externalId, t.id),
-  );
-
-  // Find missing tenants
-  const missingIds = uniqueIds.filter((id) => !tenantMap.has(id));
-
-  // Create missing tenants in batch
-  if (missingIds.length > 0) {
-    const created = await prisma.$transaction(
-      missingIds.map((externalId) =>
-        prisma.tenant.upsert({
-          where: {
-            organizationId_externalId: {
-              organizationId,
-              externalId,
-            },
-          },
-          create: {
-            organizationId,
-            externalId,
-            name: externalId,
-          },
-          update: {},
-          select: { id: true, externalId: true },
-        }),
-      ),
-    );
-
-    created.forEach((t: { id: string; externalId: string }) =>
-      tenantMap.set(t.externalId, t.id),
-    );
-  }
-
-  return tenantMap;
-}
-
-/**
- * Check idempotency for events
- * Returns map of idempotency_key -> existing event_id
- */
-async function checkIdempotency(
+// The organization owns the idempotency namespace. Lock it before checking
+// existing events so every writer sees the previous committed batch.
+async function ingest(
+  tx: Prisma.TransactionClient,
   organizationId: string,
   events: ParsedEvent[],
-): Promise<Map<string, string>> {
-  const duplicates = new Map<string, string>();
-
-  const eventsWithKeys = events.filter((e) => e.idempotency_key);
-  if (eventsWithKeys.length === 0) return duplicates;
-
-  // Check Redis cache first
-  await Promise.all(
-    eventsWithKeys.map(async (event) => {
-      const existingId = await withRedisFallback(
-        () => checkIdempotencyKey(organizationId, event.idempotency_key!),
-        async () => null,
-      );
-      if (existingId) {
-        duplicates.set(event.idempotency_key!, existingId);
-      }
-    }),
+  keys: Set<string>,
+) {
+  await tx.$queryRaw`SELECT id FROM organizations WHERE id = ${organizationId} FOR UPDATE`;
+  const prior = keys.size
+    ? await tx.usageEvent.findMany({
+        where: { organizationId, idempotencyKey: { in: [...keys] } },
+        select: { id: true, idempotencyKey: true },
+      })
+    : [];
+  const existing = new Map(prior.map((row) => [row.idempotencyKey, row.id]));
+  const pending = events.filter(
+    (e) => !e.idempotency_key || !existing.has(e.idempotency_key),
   );
-
-  // For keys not in Redis, check database
-  const uncachedKeys = eventsWithKeys
-    .filter((e) => !duplicates.has(e.idempotency_key!))
-    .map((e) => e.idempotency_key!);
-
-  if (uncachedKeys.length > 0) {
-    const existingEvents = await prisma.usageEvent.findMany({
-      where: {
-        organizationId,
-        idempotencyKey: { in: uncachedKeys },
-      },
-      select: { id: true, idempotencyKey: true },
-    });
-
-    existingEvents.forEach(
-      (e: { id: string; idempotencyKey: string | null }) => {
-        if (e.idempotencyKey) {
-          duplicates.set(e.idempotencyKey, e.id);
-          // Cache in Redis for future lookups
-          setIdempotencyKey(organizationId, e.idempotencyKey, e.id).catch(
-            () => {},
-          );
-        }
-      },
+  const names = [...new Set(pending.map((e) => e.tenant_id))];
+  const tenants = await tx.tenant.findMany({
+    where: { organizationId, externalId: { in: names } },
+    select: { id: true, externalId: true },
+  });
+  const ids = new Map(tenants.map((t) => [t.externalId, t.id]));
+  const totals = new Map<
+    string,
+    { tenantId: string; event: ParsedEvent; quantity: Prisma.Decimal }
+  >();
+  for (const event of pending) {
+    const tenantId = ids.get(event.tenant_id);
+    if (!tenantId) continue; // New tenants have no configured limits.
+    const key = JSON.stringify([tenantId, event.event_type]);
+    const quantity = (totals.get(key)?.quantity ?? new Prisma.Decimal(0)).plus(
+      event.quantity,
     );
+    totals.set(key, { tenantId, event, quantity });
   }
 
-  return duplicates;
-}
-
-/**
- * Check quotas for all events grouped by tenant/eventType
- */
-async function checkQuotas(
-  events: Array<ParsedEvent & { internalTenantId: string }>,
-): Promise<QuotaViolation[]> {
   const violations: QuotaViolation[] = [];
-
-  // Group events by tenant + eventType to aggregate quantities
-  const grouped = new Map<
-    string,
-    {
-      tenantId: string;
-      eventType: string;
-      quantity: number;
-      externalTenantId: string;
-    }
-  >();
-
-  for (const event of events) {
-    const key = `${event.internalTenantId}:${event.event_type}`;
-    const existing = grouped.get(key);
-    if (existing) {
-      existing.quantity += event.quantity;
-    } else {
-      grouped.set(key, {
-        tenantId: event.internalTenantId,
-        eventType: event.event_type,
-        quantity: event.quantity,
-        externalTenantId: event.tenant_id,
+  const now = new Date();
+  const limits = totals.size
+    ? await tx.quotaLimit.findMany({
+        where: {
+          tenantId: { in: [...ids.values()] },
+          enforcementMode: { not: "DISABLED" },
+        },
+      })
+    : [];
+  for (const limit of limits) {
+    const group = totals.get(JSON.stringify([limit.tenantId, limit.eventType]));
+    if (!group) continue;
+    const result = await checkQuota(tx, limit, group.quantity, now);
+    if (!result.allowed) {
+      violations.push({
+        tenant_id: group.event.tenant_id,
+        event_type: group.event.event_type,
+        error: buildQuotaErrorResponse(result),
       });
     }
   }
+  if (violations.length) return { violations } as const;
 
-  // Check quotas in parallel
-  await Promise.all(
-    Array.from(grouped.values()).map(
-      async ({ tenantId, eventType, quantity, externalTenantId }) => {
-        const result = await checkQuota({ tenantId, eventType, quantity });
-        if (!result.allowed) {
-          violations.push({
-            tenant_id: externalTenantId,
-            event_type: eventType,
-            error: buildQuotaErrorResponse(result),
-          });
-        }
-      },
-    ),
-  );
-
-  return violations;
-}
-
-/**
- * Process a single event
- */
-async function processSingleEvent(
-  event: ParsedEvent,
-  organizationId: string,
-  tenantMap: Map<string, string>,
-  duplicates: Map<string, string>,
-): Promise<ProcessedEvent> {
-  // Check for duplicate
-  if (event.idempotency_key && duplicates.has(event.idempotency_key)) {
-    return {
-      id: duplicates.get(event.idempotency_key)!,
-      tenant_id: event.tenant_id,
-      event_type: event.event_type,
-      idempotency_key: event.idempotency_key,
-      deduplicated: true,
-    };
+  const missing = names.filter((name) => !ids.has(name));
+  if (missing.length) {
+    await tx.tenant.createMany({
+      data: missing.map((externalId) => ({
+        organizationId,
+        externalId,
+        name: externalId,
+      })),
+      skipDuplicates: true,
+    });
+    const created = await tx.tenant.findMany({
+      where: { organizationId, externalId: { in: missing } },
+      select: { id: true, externalId: true },
+    });
+    for (const tenant of created) ids.set(tenant.externalId, tenant.id);
   }
 
-  const tenantId = tenantMap.get(event.tenant_id)!;
-
-  let usageEvent: { id: string };
-  try {
-    usageEvent = await prisma.usageEvent.create({
-      data: {
-        tenantId,
+  const inserts: Prisma.UsageEventCreateManyInput[] = [];
+  const processed: ProcessedEvent[] = events.map((event) => {
+    const priorId = event.idempotency_key
+      ? existing.get(event.idempotency_key)
+      : undefined;
+    const id = priorId ?? randomUUID();
+    if (!priorId) {
+      inserts.push({
+        id,
         organizationId,
+        tenantId: ids.get(event.tenant_id)!,
         eventType: event.event_type,
         quantity: event.quantity,
-        metadata: (event.metadata ?? {}) as Record<
-          string,
-          string | number | boolean
-        >,
-        timestamp: event.timestamp ? new Date(event.timestamp) : new Date(),
         idempotencyKey: event.idempotency_key,
-      },
-    });
-  } catch (error) {
-    // Another request may have committed between the lookup and this insert.
-    if (!event.idempotency_key || !(error instanceof Prisma.PrismaClientKnownRequestError)
-        || error.code !== "P2002") {
-      throw error;
+        metadata: (event.metadata ?? {}) as Prisma.InputJsonObject,
+        timestamp: event.timestamp ? new Date(event.timestamp) : now,
+        createdAt: now,
+      });
     }
-    const existing = await prisma.usageEvent.findUnique({
-      where: {
-        organizationId_idempotencyKey: {
-          organizationId,
-          idempotencyKey: event.idempotency_key,
-        },
-      },
-      select: { id: true },
-    });
-    if (!existing) throw error;
     return {
-      id: existing.id,
+      id,
       tenant_id: event.tenant_id,
       event_type: event.event_type,
       idempotency_key: event.idempotency_key,
-      deduplicated: true,
+      deduplicated: Boolean(priorId),
     };
-  }
+  });
+  if (inserts.length) await tx.usageEvent.createMany({ data: inserts });
+  return { processed, pending, ids } as const;
+}
 
-  // Cache idempotency key if provided
-  if (event.idempotency_key) {
-    setIdempotencyKey(
-      organizationId,
-      event.idempotency_key,
-      usageEvent.id,
-    ).catch(() => {});
-  }
-
+function trackCommittedEvent(event: ParsedEvent, tenantId: string) {
   // Update rolling counters (fire and forget)
   const now = event.timestamp ? new Date(event.timestamp) : new Date();
   const hourBucket = now.toISOString().slice(0, 13);
@@ -305,14 +179,6 @@ async function processSingleEvent(
     },
     async () => null,
   ).catch(() => {});
-
-  return {
-    id: usageEvent.id,
-    tenant_id: event.tenant_id,
-    event_type: event.event_type,
-    idempotency_key: event.idempotency_key,
-    deduplicated: false,
-  };
 }
 
 export async function POST(req: NextRequest) {
@@ -431,44 +297,24 @@ export async function POST(req: NextRequest) {
       keys.add(key);
     }
 
-    // Step 1: Find or create all tenants in batch (fixes N+1)
-    const tenantExternalIds = events.map((e) => e.tenant_id);
-    const tenantMap = await findOrCreateTenants(
-      organizationId,
-      tenantExternalIds,
+    const result = await prisma.$transaction(
+      (tx) => ingest(tx, organizationId, events, keys),
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
-
-    // Step 2: Check idempotency for all events
-    const duplicates = await checkIdempotency(organizationId, events);
-
-    // Step 3: Prepare events with internal tenant IDs (exclude duplicates from quota check)
-    const newEvents = events
-      .filter((e) => !e.idempotency_key || !duplicates.has(e.idempotency_key))
-      .map((e) => ({
-        ...e,
-        internalTenantId: tenantMap.get(e.tenant_id)!,
-      }));
-
-    // Step 4: Check quotas for new events
-    const quotaViolations = await checkQuotas(newEvents);
-
-    if (quotaViolations.length > 0) {
+    if (result.violations) {
       return NextResponse.json(
         {
           error: "Quota exceeded for one or more events",
           code: "QUOTA_EXCEEDED",
-          violations: quotaViolations,
+          violations: result.violations,
         },
         { status: 403 },
       );
     }
-
-    // Step 5: Process all events
-    const processedEvents = await Promise.all(
-      events.map((event) =>
-        processSingleEvent(event, organizationId, tenantMap, duplicates),
-      ),
-    );
+    for (const event of result.pending) {
+      trackCommittedEvent(event, result.ids.get(event.tenant_id)!);
+    }
+    const processedEvents = result.processed;
 
     // Build response
     const newCount = processedEvents.filter((e) => !e.deduplicated).length;
@@ -536,12 +382,20 @@ export async function GET(req: NextRequest) {
     const endDate = searchParams.get("end_date");
     const limit = Number(searchParams.get("limit") ?? "100");
     if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
-      return NextResponse.json({ error: "limit must be an integer from 1 to 1000" }, { status: 400 });
+      return NextResponse.json(
+        { error: "limit must be an integer from 1 to 1000" },
+        { status: 400 },
+      );
     }
-    if ((startDate !== null && !Number.isFinite(Date.parse(startDate))) ||
-        (endDate !== null && !Number.isFinite(Date.parse(endDate))) ||
-        (startDate && endDate && Date.parse(startDate) > Date.parse(endDate))) {
-      return NextResponse.json({ error: "Invalid date range" }, { status: 400 });
+    if (
+      (startDate !== null && !Number.isFinite(Date.parse(startDate))) ||
+      (endDate !== null && !Number.isFinite(Date.parse(endDate))) ||
+      (startDate && endDate && Date.parse(startDate) > Date.parse(endDate))
+    ) {
+      return NextResponse.json(
+        { error: "Invalid date range" },
+        { status: 400 },
+      );
     }
 
     // Build where clause
